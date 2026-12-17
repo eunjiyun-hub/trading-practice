@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""차트 수집기 (야후 파이낸스, 증권사 API 불필요)
+"""차트 수집기 (야후 파이낸스 + 네이버 증권, 증권사 API 불필요)
 
   python collector/collect.py                 관심종목(watchlist.txt) 전체 갱신
   python collector/collect.py 005930 000660   이 종목들을 관심종목에 넣고 수집
@@ -9,6 +9,7 @@
 
 받는 범위(야후 제공 한도): 일봉 5년, 60분봉 약 2년, 5분봉 최근 약 60일, 1분봉 최근 약 30일.
 1분봉·5분봉은 날짜별 파일로 쌓이므로, 꾸준히 실행하면 과거 1분봉이 계속 남는다.
+야후 분봉에는 15:00 이후가 없어서, 네이버가 주는 최근 며칠의 1분봉(15:30 종가 단일가 포함)으로 덮어 보강한다.
 """
 import sys, os, json, time, re, subprocess, calendar
 import datetime as dt
@@ -109,6 +110,108 @@ def fetch(sym, interval, start, end, tries=2):
     if err:
         log('    받기 실패(%s %s): %s' % (sym, interval, str(err)[:120]))
     return []
+
+
+# ───────── 네이버에서 받기(최근 며칠의 1분봉) ─────────
+NAVER = {'off': False}
+NAVER_PAUSE = 0.3
+
+
+def _naver_raw(code, start, end):
+    """start, end: 'YYYYMMDDHHMM' → [{localDateTime, currentPrice, openPrice, highPrice, lowPrice, accumulatedTradingVolume}]"""
+    import urllib.request
+    url = 'https://api.stock.naver.com/chart/domestic/item/%s/minute?startDateTime=%s&endDateTime=%s' % (code, start, end)
+    req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36',
+                                               'Referer': 'https://m.stock.naver.com/', 'Accept': 'application/json'})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        js = json.loads(r.read().decode('utf-8'))
+    if not isinstance(js, list):
+        raise ValueError('예상과 다른 응답')
+    return js
+
+
+def naver_day(code, ymd):
+    """하루치 1분봉 → [(분, 시, 고, 저, 종, 거래량)]. 네이버에 그 날짜가 없으면 []."""
+    rows = {}
+
+    def take(js):
+        n0 = len(rows)
+        for it in js:
+            t = str(it.get('localDateTime', ''))
+            if len(t) < 12 or t[:8] != str(ymd):
+                continue
+            m = int(t[8:10]) * 60 + int(t[10:12])
+            o, h, l, c = (it.get(k) for k in ('openPrice', 'highPrice', 'lowPrice', 'currentPrice'))
+            if None in (o, h, l, c) or min(o, h, l, c) <= 0 or not OPEN_M <= m <= CLOSE_M:
+                continue
+            rows[m] = (m, px(o), px(h), px(l), px(c), int(it.get('accumulatedTradingVolume') or 0))
+        return len(rows) > n0
+
+    hhmm = lambda m: '%d%02d%02d' % (ymd, m // 60, m % 60)
+    start = OPEN_M
+    for _ in range(12):  # 한 번에 다 오지 않으면 받은 뒤부터 이어서 받는다
+        time.sleep(NAVER_PAUSE)
+        if not take(_naver_raw(code, hhmm(start), hhmm(CLOSE_M + 10))) or max(rows) >= CLOSE_M:
+            break
+        start = max(rows) + 1
+    for _ in range(12):  # 뒤쪽만 온 경우 앞쪽을 채운다
+        if not rows or min(rows) <= OPEN_M + 1:
+            break
+        time.sleep(NAVER_PAUSE)
+        if not take(_naver_raw(code, hhmm(OPEN_M), hhmm(min(rows) - 1))):
+            break
+    out = [rows[k] for k in sorted(rows)]
+    vs = [r[5] for r in out]
+    if len(vs) > 30 and all(vs[i] >= vs[i - 1] for i in range(1, len(vs))):  # 누적 거래량으로 올 때는 봉별로 바꾼다
+        out = [out[0]] + [out[i][:5] + (vs[i] - vs[i - 1],) for i in range(1, len(out))]
+    return out
+
+
+def naver_fill(code, d, meta, trade_days, today, closed):
+    """네이버가 주는 최근 날짜의 1분봉을 날짜별 파일에 덮어쓴다 → (보강한 날짜 수, {날짜: 15시대 봉})"""
+    done, late = 0, {}
+    if NAVER['off']:
+        return done, late
+    today_ymd = today.year * 10000 + today.month * 100 + today.day
+    for k in range(41):
+        day = today - dt.timedelta(days=k)
+        ymd = day.year * 10000 + day.month * 100 + day.day
+        if ymd <= meta.get('nv_empty', 0):
+            break  # 여기부터는 네이버 보관 기간 밖
+        if ymd not in trade_days and (ymd != today_ymd or day.weekday() >= 5):
+            continue
+        path = d / '1' / ('%d.json' % ymd)
+        cur = load(path) or {}
+        if cur.get('src') == 'n' and cur.get('full'):
+            continue
+        try:
+            rows = naver_day(code, ymd)
+        except Exception as e:
+            NAVER['off'] = True
+            log('    네이버 분봉을 받지 못해 이번에는 야후 분봉만 씁니다: %s' % str(e)[:100])
+            break
+        if not rows:
+            if ymd < today_ymd:
+                meta['nv_empty'] = ymd
+                break
+            continue
+        merged = {}
+        for i, t in enumerate(cur.get('t', [])):
+            merged[t] = (t, cur['o'][i], cur['h'][i], cur['l'][i], cur['c'][i], cur['v'][i])
+        for r in rows:
+            merged[r[0]] = r
+        ms = sorted(merged)
+        past = ymd != today_ymd or closed
+        out = {'t': ms, 'o': [merged[m][1] for m in ms], 'h': [merged[m][2] for m in ms], 'l': [merged[m][3] for m in ms],
+               'c': [merged[m][4] for m in ms], 'v': [merged[m][5] for m in ms], 'full': past}
+        if past:
+            out['src'] = 'n'
+        dump(path, out)
+        done += 1
+        tail = [merged[m] for m in ms if m >= 900]
+        if past and tail:
+            late[ymd] = (tail[0][1], max(r[2] for r in tail), min(r[3] for r in tail), tail[-1][4], sum(r[5] for r in tail))
+    return done, late
 
 
 # ───────── 도구 ─────────
@@ -304,10 +407,26 @@ def collect_one(code, master, now):
                 n += 1
         got[iv] = n
 
+    # 4) 네이버 1분봉으로 보강(15:00~15:30 포함). 그 날짜들은 60분봉에도 15시 봉을 넣어 준다
+    nv, late = naver_fill(code, d, meta, trade_days, today, closed)
+    if late:
+        hj = load(d / '60.json') or {}
+        merged = {}
+        for i, t in enumerate(hj.get('t', [])):
+            merged[t] = (hj['o'][i], hj['h'][i], hj['l'][i], hj['c'][i], hj['v'][i])
+        for ymd, bar in late.items():
+            merged[int(dt.datetime(ymd // 10000, ymd // 100 % 100, ymd % 100, 15, 0, tzinfo=KST).timestamp())] = bar
+        ts = sorted(merged)
+        dump(d / '60.json', {'t': ts, 'o': [merged[k][0] for k in ts], 'h': [merged[k][1] for k in ts],
+                             'l': [merged[k][2] for k in ts], 'c': [merged[k][3] for k in ts], 'v': [merged[k][4] for k in ts]})
+
     name = (master.get(code) or [None, None])[1] or meta.get('name') or lookup_name(code) or code
     mkt = (master.get(code) or [None, None, ''])[2] or ('KOSDAQ' if sym.endswith('.KQ') else 'KOSPI')
-    write_meta(code, {'name': name, 'sym': sym, 'mkt': mkt})
-    log('  %s %s: 일봉 %d일, 60분봉 %s, 1분봉 +%d일, 5분봉 +%d일' % (code, name, len(days), '갱신' if hrs else '실패', got.get('1', 0), got.get('5', 0)))
+    base = {'name': name, 'sym': sym, 'mkt': mkt}
+    if meta.get('nv_empty'):
+        base['nv_empty'] = meta['nv_empty']
+    write_meta(code, base)
+    log('  %s %s: 일봉 %d일, 60분봉 %s, 1분봉 +%d일, 5분봉 +%d일, 네이버 1분봉 보강 %d일' % (code, name, len(days), '갱신' if hrs else '실패', got.get('1', 0), got.get('5', 0), nv))
     return True
 
 
